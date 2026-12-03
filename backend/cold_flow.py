@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from backend import store
+from backend import store, writelock
 from backend.mutex import acquire, release, require_holder
 from backend.policy import PolicyError, assert_formal_ticket
+from backend.recon_flow import formal_available_kg
 
 
 def list_placements(conn) -> list[dict]:
@@ -74,36 +75,65 @@ def outbound_cut(
 
     if float(kg_out) <= 0:
         raise PolicyError("扣余公斤须为正")
-    if float(kg_out) > float(drum["residual_kg"]) + 1e-9:
-        raise PolicyError("扣余超过桶内余量")
 
     lock_name = f"drum:{drum_id}"
-    acquire(conn, lock_name, actor)
-    try:
-        require_holder(conn, lock_name, actor)
-        now = datetime.now(timezone.utc).isoformat()
-        new_residual = float(drum["residual_kg"]) - float(kg_out)
-        status = "空桶" if new_residual <= 1e-9 else "有蜜"
-        conn.execute(
-            "UPDATE drum_units SET residual_kg=?, status=?, updated_at=? WHERE id=?",
-            (max(0.0, new_residual), status, now, drum_id),
-        )
-        cur = conn.execute(
-            """INSERT INTO outbound_cuts(cut_code, drum_id, ticket_id, kg_out, created_at, operator)
-               VALUES (?,?,?,?,?,?)""",
-            (cut_code, drum_id, ticket_id, kg_out, now, actor),
-        )
-        cid = cur.lastrowid
-        store.write_journal(
-            conn,
-            actor,
-            "outbound.cut",
-            f"cut:{cid}",
-            {"kg_out": kg_out, "residual": new_residual},
-        )
-        conn.commit()
-    finally:
-        release(conn, lock_name, actor)
+    # 与定级写口同键串行，避免同桶批并发各按旧余量扣减。
+    with writelock.keyed(lock_name):
+        acquire(conn, lock_name, actor)
+        try:
+            require_holder(conn, lock_name, actor)
+            drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
+            if not drum:
+                raise LookupError("蜜桶不存在")
+            ticket = store.fetchone(
+                conn, "SELECT * FROM grade_tickets WHERE id=?", (ticket_id,)
+            )
+            if not ticket:
+                raise LookupError("定级证不存在")
+            # 持锁后再核一遍正式证，防止升正/重复出证与扣余交错。
+            assert_formal_ticket(ticket)
+            if ticket["grade"] == "等外":
+                raise PolicyError("等外定级证禁止出库扣余")
+            fill = store.fetchone(
+                conn, "SELECT * FROM drum_fills WHERE id=?", (ticket["fill_id"],)
+            )
+            if not fill or fill["drum_id"] != drum_id:
+                raise PolicyError("定级证与蜜桶不匹配")
+            if not fill["sealed"]:
+                raise PolicyError("桶批未封存，禁止扣余")
+            # 甲口径：仅影子定级证所辖桶批不得作出库依据。
+            # 可扣上限只算合格正式证覆盖的公斤，扣掉已扣公斤。
+            available = formal_available_kg(conn, drum_id)
+            if float(kg_out) > available + 1e-9:
+                raise PolicyError(
+                    "扣余超过正式定级证覆盖的未扣余量：影子定级证所辖桶批蜜量不得作为出库依据"
+                )
+            if float(kg_out) > float(drum["residual_kg"]) + 1e-9:
+                raise PolicyError("扣余超过桶内余量")
+
+            now = datetime.now(timezone.utc).isoformat()
+            new_residual = float(drum["residual_kg"]) - float(kg_out)
+            status = "空桶" if new_residual <= 1e-9 else "有蜜"
+            conn.execute(
+                "UPDATE drum_units SET residual_kg=?, status=?, updated_at=? WHERE id=?",
+                (max(0.0, new_residual), status, now, drum_id),
+            )
+            cur = conn.execute(
+                """INSERT INTO outbound_cuts(cut_code, drum_id, ticket_id, kg_out, created_at, operator)
+                   VALUES (?,?,?,?,?,?)""",
+                (cut_code, drum_id, ticket_id, kg_out, now, actor),
+            )
+            cid = cur.lastrowid
+            store.write_journal(
+                conn,
+                actor,
+                "outbound.cut",
+                f"cut:{cid}",
+                {"kg_out": kg_out, "residual": new_residual},
+            )
+            conn.commit()
+        finally:
+            release(conn, lock_name, actor)
     return get_cut(conn, cid)
 
 

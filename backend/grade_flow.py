@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from backend import optics_stub, store
+from fastapi import HTTPException
+
+from backend import optics_stub, store, writelock
 from backend.mutex import acquire, release, require_holder
 from backend.policy import PolicyError, assert_fill_sealed, grade_from_metrics
+from backend.recon_flow import kit_board
 
 
 def list_samples(conn, fill_id: int | None = None) -> list[dict]:
@@ -129,43 +132,63 @@ def issue_ticket(
     grade = grade_from_metrics(moisture, brix)
 
     lock_name = f"grade:fill:{fill_id}"
-    acquire(conn, lock_name, actor)
-    try:
-        require_holder(conn, lock_name, actor)
-        now = datetime.now(timezone.utc).isoformat()
-        status = "影子" if as_shadow else "正式"
-        cur = conn.execute(
-            """INSERT INTO grade_tickets(
-                 ticket_code, fill_id, grade, moisture_pct, brix, is_shadow, status, operator, created_at
-               ) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (
-                ticket_code,
-                fill_id,
-                grade,
-                moisture,
-                brix,
-                1 if as_shadow else 0,
-                status,
+    # 进程内按桶批串行：SQLite 单连接下若仅靠库内互斥，同桶批并发会被放行。
+    with writelock.keyed(lock_name):
+        acquire(conn, lock_name, actor)
+        try:
+            require_holder(conn, lock_name, actor)
+            # 齐套与正式定级联查同事务口径：正式证冲突即整笔拒写，不留脏行。
+            if not as_shadow:
+                dup = store.fetchone(
+                    conn,
+                    """
+                    SELECT id FROM grade_tickets
+                    WHERE fill_id=? AND is_shadow=0 AND status='正式' AND grade<>'等外'
+                    LIMIT 1
+                    """,
+                    (fill_id,),
+                )
+                if dup:
+                    raise PolicyError("该桶批已持合格正式定级证，禁止重复出具正式证")
+            now = datetime.now(timezone.utc).isoformat()
+            status = "影子" if as_shadow else "正式"
+            cur = conn.execute(
+                """INSERT INTO grade_tickets(
+                     ticket_code, fill_id, grade, moisture_pct, brix, is_shadow, status, operator, created_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    ticket_code,
+                    fill_id,
+                    grade,
+                    moisture,
+                    brix,
+                    1 if as_shadow else 0,
+                    status,
+                    actor,
+                    now,
+                ),
+            )
+            tid = cur.lastrowid
+            store.write_journal(
+                conn,
                 actor,
-                now,
-            ),
-        )
-        tid = cur.lastrowid
-        store.write_journal(
-            conn,
-            actor,
-            "grade.issue",
-            f"ticket:{tid}",
-            {"grade": grade, "shadow": as_shadow},
-        )
-        conn.commit()
-    finally:
-        release(conn, lock_name, actor)
+                "grade.issue",
+                f"ticket:{tid}",
+                {"grade": grade, "shadow": as_shadow},
+            )
+            conn.commit()
+        finally:
+            release(conn, lock_name, actor)
     return get_ticket(conn, tid)
 
 
 def promote_shadow(conn, ticket_id: int, actor: str) -> dict:
-    """影子定级证在桶批封存后升正。"""
+    """影子定级证在桶批封存后升正。
+
+    升正与齐套点亮在同一持锁区间内完成：只有赢得「影子齐套令牌」的一方
+    才把 is_shadow 改 0，且同桶批只允许一张正式证落库。
+    争用落败方抛 409 并回报齐套灯状态（熄），不得抬升正式齐套计数。
+    """
     ticket = get_ticket(conn, ticket_id)
     if not ticket:
         raise LookupError("定级证不存在")
@@ -174,17 +197,65 @@ def promote_shadow(conn, ticket_id: int, actor: str) -> dict:
     if not ticket["fill_sealed"]:
         raise PolicyError("桶批尚未封存，影子证不得升正")
     lock_name = f"grade:fill:{ticket['fill_id']}"
-    acquire(conn, lock_name, actor)
-    try:
-        require_holder(conn, lock_name, actor)
-        conn.execute(
-            "UPDATE grade_tickets SET is_shadow=0, status='正式' WHERE id=?",
-            (ticket_id,),
-        )
-        store.write_journal(conn, actor, "grade.promote", f"ticket:{ticket_id}", {})
-        conn.commit()
-    finally:
-        release(conn, lock_name, actor)
+    with writelock.keyed(lock_name):
+        acquire(conn, lock_name, actor)
+        try:
+            require_holder(conn, lock_name, actor)
+            current = get_ticket(conn, ticket_id)
+            if current is None or not current["is_shadow"]:
+                # 同桶批另一张影子证已先赢下令牌（已被原子的 UPDATE 排除）
+                board = kit_board(conn)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "promoted": False,
+                        "reason": "影子齐套令牌已被同桶批另一方赢下",
+                        "light": "熄",
+                        "kit_light": board["kit_light"],
+                        "formal_kit_count": board["formal_kit_count"],
+                    },
+                )
+            dup = store.fetchone(
+                conn,
+                """
+                SELECT id FROM grade_tickets
+                WHERE fill_id=? AND is_shadow=0 AND status='正式' AND grade<>'等外'
+                LIMIT 1
+                """,
+                (ticket["fill_id"],),
+            )
+            if dup:
+                board = kit_board(conn)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "promoted": False,
+                        "reason": "同桶批已持合格正式定级证，禁止再升正",
+                        "light": "熄",
+                        "kit_light": board["kit_light"],
+                        "formal_kit_count": board["formal_kit_count"],
+                    },
+                )
+            cur = conn.execute(
+                "UPDATE grade_tickets SET is_shadow=0, status='正式' WHERE id=? AND is_shadow=1",
+                (ticket_id,),
+            )
+            if cur.rowcount != 1:
+                board = kit_board(conn)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "promoted": False,
+                        "reason": "影子齐套令牌已被同桶批另一方赢下",
+                        "light": "熄",
+                        "kit_light": board["kit_light"],
+                        "formal_kit_count": board["formal_kit_count"],
+                    },
+                )
+            store.write_journal(conn, actor, "grade.promote", f"ticket:{ticket_id}", {})
+            conn.commit()
+        finally:
+            release(conn, lock_name, actor)
     return get_ticket(conn, ticket_id)
 
 
@@ -192,9 +263,11 @@ def grade_board(conn) -> dict:
     rows = list_tickets(conn)
     formal = sum(1 for r in rows if not r["is_shadow"] and r["status"] == "正式")
     shadow = sum(1 for r in rows if r["is_shadow"])
+    # 定级分册独立：正式/影子分栏，不得用影子补正式。
     return {
         "ticket_count": len(rows),
         "formal_count": formal,
         "shadow_count": shadow,
+        "formal_light": "亮" if formal else "熄",
         "sample_count": len(list_samples(conn)),
     }

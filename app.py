@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend import (
+    audit_flow,
     cold_flow,
     colony_flow,
     drum_flow,
@@ -20,6 +21,7 @@ from backend import (
     nectar_rules,
     optics_stub,
     policy,
+    recon_flow,
     store,
 )
 
@@ -129,10 +131,25 @@ def api_dashboard(authorization: str | None = Header(default=None)):
         "sessions": extract_flow.session_board(conn),
         "drums": drum_flow.drum_board(conn),
         "grades": grade_flow.grade_board(conn),
+        # 齐套分册：与定级分册分开，落败/影子行不得点亮齐套灯
+        "kit": recon_flow.kit_board(conn),
+        "audit": audit_flow.audit_board(conn),
         "cold": cold_flow.cold_board(conn),
         "optics": optics_stub.get_state(conn),
         "humid": humid_stub.get_state(conn),
     }
+
+
+@app.get("/api/recon/kit")
+def api_recon_kit(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return recon_flow.kit_board(db())
+
+
+@app.get("/api/audit")
+def api_audit(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return audit_flow.audit_board(db())
 
 
 @app.get("/api/journal")

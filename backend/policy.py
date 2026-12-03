@@ -26,7 +26,7 @@ def assert_fill_sealed(fill: dict) -> None:
 
 def assert_formal_ticket(ticket: dict) -> None:
     if ticket.get("is_shadow") or ticket.get("status") != "正式":
-        raise PolicyError("须绑定正式定级证方可出库扣余")
+        raise PolicyError("须绑定正式定级证方可出库扣余：影子定级证禁作出库依据")
 
 
 def grade_from_metrics(moisture_pct: float, brix: float) -> str:

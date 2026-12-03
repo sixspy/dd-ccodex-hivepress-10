@@ -25,6 +25,34 @@
 
     <div class="grid two">
       <div class="card">
+        <h2>齐套对账（影子证不计）</h2>
+        <p class="muted">齐套统计与正式定级联查同事务口径：仅影子证所辖桶批一律不点亮齐套灯，也不抬升正式齐套计数。</p>
+        <div id="kit_light" class="hero-note">齐套灯：…</div>
+        <div class="grid three" id="kit_stats"></div>
+        <table>
+          <thead><tr><th>桶批</th><th>蜜桶</th><th>封存</th><th>正式证</th><th>影子证</th><th>齐套</th></tr></thead>
+          <tbody id="kit_rows"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>定级证分栏</h2>
+        <p class="muted">正式与影子分栏单列，禁止用影子数补正式数。</p>
+        <div class="grid two" id="grade_stats"></div>
+        <table>
+          <thead><tr><th>证号</th><th>桶批</th><th>等级</th><th>状态</th></tr></thead>
+          <tbody id="grade_rows"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>审计核查</h2>
+      <p class="muted">影子充正式、影子出库、重复正式证与旗标不一致均在此单列。</p>
+      <div class="grid four" id="audit_stats"></div>
+    </div>
+
+    <div class="grid two">
+      <div class="card">
         <h2>操作手册摘要</h2>
         <div id="handbook"></div>
       </div>
@@ -60,6 +88,58 @@
         .map(
           ([t, v, s]) =>
             `<div class="card" style="margin:0"><div class="muted">${t}</div><div class="stat">${v}</div><div class="muted">${s}</div></div>`
+        )
+        .join("");
+
+      const kit = dash.kit || { rows: [] };
+      const lightEl = document.getElementById("kit_light");
+      lightEl.textContent = `齐套灯：${kit.kit_light || "熄"}`;
+      lightEl.style.borderLeftColor = kit.kit_light === "亮" ? "var(--leaf)" : "var(--warn)";
+      document.getElementById("kit_stats").innerHTML = [
+        ["正式齐套", kit.formal_kit_count],
+        ["仅影子未齐", kit.shadow_only_kit_count],
+        ["影子充正式", kit.shadow_masquerade],
+      ]
+        .map(
+          ([t, v]) =>
+            `<div class="card" style="margin:0"><div class="muted">${t}</div><div class="stat ${t === "影子充正式" && v ? "warn" : ""}">${v}</div></div>`
+        )
+        .join("");
+      document.getElementById("kit_rows").innerHTML = (kit.rows || [])
+        .map(
+          (r) =>
+            `<tr><td>${HP.escapeHtml(r.fill_code)}</td><td>${HP.escapeHtml(r.drum_code)}</td><td>${r.sealed ? "是" : "否"}</td><td>${r.formal_ticket_count}</td><td>${r.shadow_ticket_count}</td><td>${HP.badge(r.light === "亮" ? "齐" : "熄", r.light === "亮" ? "seal" : "bad")}</td></tr>`
+        )
+        .join("");
+
+      const grades = dash.grades || {};
+      document.getElementById("grade_stats").innerHTML = [
+        ["正式证", grades.formal_count, grades.formal_light || "熄"],
+        ["影子证", grades.shadow_count, "单列"],
+      ]
+        .map(
+          ([t, v, s]) =>
+            `<div class="card" style="margin:0"><div class="muted">${t}</div><div class="stat ${t === "影子证" ? "" : ""}">${v}</div><div class="muted">${s}</div></div>`
+        )
+        .join("");
+      const tickets = await HP.api("/api/grades");
+      document.getElementById("grade_rows").innerHTML = tickets
+        .map(
+          (t) =>
+            `<tr><td>${HP.escapeHtml(t.ticket_code)}</td><td>${HP.escapeHtml(t.fill_code)}</td><td>${HP.escapeHtml(t.grade)}</td><td>${HP.badge(t.is_shadow ? "影子" : "正式", t.is_shadow ? "bad" : "seal")}</td></tr>`
+        )
+        .join("");
+
+      const audit = dash.audit || {};
+      document.getElementById("audit_stats").innerHTML = [
+        ["影子充正式", audit.shadow_fake_green_count || 0],
+        ["影子已出库", audit.shadow_cut_count || 0],
+        ["重复正式证", audit.duplicate_formal_count || 0],
+        ["旗标不一致", audit.inconsistent_ticket_count || 0],
+      ]
+        .map(
+          ([t, v]) =>
+            `<div class="card" style="margin:0"><div class="muted">${t}</div><div class="stat ${v ? "warn" : ""}">${v}</div></div>`
         )
         .join("");
 
